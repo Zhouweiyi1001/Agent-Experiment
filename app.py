@@ -386,6 +386,18 @@ if not st.session_state.is_logged_in:
                 st.session_state.timer_paused = saved.get("timer_paused", False)
                 st.session_state.timer_segment_start = saved.get("timer_segment_start")
                 if not st.session_state.timer_paused:
+                    # 累计计时：恢复时先把“上次运行段”结算进累计值，避免重新进入后归零。
+                    # 以存档的最后保存时刻作为离开时刻，离开页面期间（无操作）不计入任务耗时。
+                    seg = st.session_state.timer_segment_start or st.session_state.start_time
+                    last = saved.get("last_saved")
+                    if seg and last:
+                        try:
+                            seg_dt = datetime.strptime(seg, "%Y-%m-%d %H:%M:%S")
+                            last_dt = datetime.strptime(last, "%Y-%m-%d %H:%M:%S")
+                            if last_dt > seg_dt:
+                                st.session_state.timer_accumulated += (last_dt - seg_dt).total_seconds()
+                        except Exception:
+                            pass
                     st.session_state.timer_segment_start = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 st.session_state.is_finished = False
                 st.session_state.pre_test_done = saved.get("pre_test_done", False)
