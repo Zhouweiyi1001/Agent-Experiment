@@ -493,6 +493,15 @@ with st.sidebar:
             log_event("nav","timer_pause",{"note":"暂停计时"},page="sidebar")
             st.rerun()
 
+    # 累计计时说明
+    st.markdown(
+        '<div style="background:#eef4ff;border:1px solid #d6e4ff;border-radius:8px;'
+        'padding:8px 10px;margin-top:8px;font-size:12px;line-height:1.65;color:#42557a;">'
+        '💡 <b>计时说明</b>：任务耗时为累计计时，中途退出后用同一编号进入即可接着走。'
+        '若需临时离开实验，请先点击 <b>「⏸ 暂停计时」</b>，返回后点击 <b>「▶ 继续计时」</b>，'
+        '离开期间的时间将不计入任务耗时。'
+        '</div>', unsafe_allow_html=True)
+
     st.markdown("### 📌 任务速览")
     st.markdown("""
     <div class="task-brief">
