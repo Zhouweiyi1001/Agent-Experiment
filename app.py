@@ -679,7 +679,7 @@ else:
         if st.session_state.last_agent_reply and not st.session_state.is_generating:
             st.markdown('<div class="ops-title"><span class="dot"></span>对最近一条智能体回复执行复制操作</div>',
                         unsafe_allow_html=True)
-            st.markdown('<div class="ops-note">点击下列按钮记录一次复制操作；请在弹出内容中手动选取所需文本。</div>',
+            st.markdown('<div class="ops-note">网页无法自动捕获系统复制动作，如需留下复制记录，请点击下方按钮；点击后会显示可选取的文本，请在其中手动复制所需内容。</div>',
                         unsafe_allow_html=True)
             cc1, cc2 = st.columns(2)
             with cc1:
@@ -711,9 +711,63 @@ else:
         st.markdown('<div class="sec-title"><span class="bar"></span>📝 本地文档编辑区</div>',
                     unsafe_allow_html=True)
         disabled_flag = st.session_state.is_generating
+
+        def apply_edit_action(kind, flash=""):
+            """编辑区快捷操作：真实修改正文 + 明确写入行为编码（TE1/RV4/TE4/TE3）。
+            仅在 text_area 实例化之前调用，直接写其 key 才合法。"""
+            cur = st.session_state.get("editor_text", "") or ""
+            code = {"paste": "TE1", "del_pasted": "RV4",
+                    "add_ref": "TE4", "del_para": "TE3"}[kind]
+            detail = {"behavior_code": code, "before_chars": len(cur)}
+            if kind == "paste":
+                reply = st.session_state.get("last_agent_reply", "") or ""
+                if not reply.strip():
+                    st.session_state["edit_flash_warn"] = "当前没有可粘贴的智能体回复，请先与智能体对话。"
+                    return
+                new = (cur.rstrip() + "\n\n" + reply).strip()
+                detail["pasted_chars"] = len(reply)
+                detail["preset_markers_pasted"] = find_preset_markers_in_text(reply)
+            elif kind == "del_pasted":
+                reply = (st.session_state.get("last_agent_reply", "") or "").strip()
+                detail["preset_markers_removed"] = find_preset_markers_in_text(reply)
+                if reply and reply in cur:
+                    new = cur.replace(reply, "").strip()
+                    detail["removed_chars"] = len(reply)
+                else:
+                    new = cur
+                    detail["note"] = "未找到完整粘贴段落，仅记录删除意图"
+            elif kind == "add_ref":
+                new = cur.rstrip() + "\n[1]"
+                detail["note"] = "在正文末尾插入引用标注 [1]"
+            else:  # del_para：文本框无法感知选区，记录意图 + 由 diff 检测补记
+                new = cur
+                detail["note"] = "记录删减意图，请在上方文本框手动删减（系统自动记录文本变化）"
+            log_event("edit", "edit_" + kind, detail, page="本地文档编辑区",
+                      detection_method="intent" if kind == "del_para" else "callback")
+            if kind != "del_para":
+                # 写 editor_text（数据源）；temp_editor 由下方 text_area 用 value 重新接管，避免写已实例化 widget 的 key
+                st.session_state.editor_text = new
+                st.session_state.editor_prev_text = new
+                st.session_state["temp_editor"] = new
+            save_data(st.session_state.exp_id, st.session_state.messages, st.session_state.logs,
+                      st.session_state.editor_text, st.session_state.start_time,
+                      st.session_state.final_text, st.session_state.doc_title,
+                      False, True, True, st.session_state.timer_accumulated,
+                      st.session_state.timer_paused, st.session_state.timer_segment_start)
+            if flash:
+                st.session_state["edit_flash"] = flash
+
+        # ---- 挂起操作：按钮点击后 rerun，在 text_area 实例化之前执行，规避 key 冲突 ----
+        _pending = st.session_state.pop("edit_pending", None)
+        if _pending and not disabled_flag:
+            apply_edit_action(_pending[0], _pending[1])
         _flash = st.session_state.pop("edit_flash", "")
         if _flash:
             st.success(_flash)
+        _warn = st.session_state.pop("edit_flash_warn", "")
+        if _warn:
+            st.warning(_warn)
+
         st.session_state.doc_title = st.text_input(
             "文档标题：", value=st.session_state.doc_title,
             placeholder="论文标题：一个具体、聚焦的标题", disabled=disabled_flag,
@@ -752,52 +806,15 @@ else:
                       False,True,True,st.session_state.timer_accumulated,
                       st.session_state.timer_paused,st.session_state.timer_segment_start)
 
-        def apply_edit_action(kind, flash=""):
-            """编辑区快捷操作：真实修改正文 + 明确写入行为编码（TE1/RV4/TE4/TE3）。"""
-            if disabled_flag:
-                return
-            cur = st.session_state.get("temp_editor", "") or ""
-            code = {"paste": "TE1", "del_pasted": "RV4",
-                    "add_ref": "TE4", "del_para": "TE3"}[kind]
-            detail = {"behavior_code": code, "before_chars": len(cur)}
-            if kind == "paste":
-                reply = st.session_state.get("last_agent_reply", "") or ""
-                if not reply.strip():
-                    st.warning("当前没有可粘贴的智能体回复，请先与智能体对话。")
-                    return
-                new = (cur.rstrip() + "\n\n" + reply).strip()
-                detail["pasted_chars"] = len(reply)
-                detail["preset_markers_pasted"] = find_preset_markers_in_text(reply)
-            elif kind == "del_pasted":
-                reply = (st.session_state.get("last_agent_reply", "") or "").strip()
-                detail["preset_markers_removed"] = find_preset_markers_in_text(reply)
-                if reply and reply in cur:
-                    new = cur.replace(reply, "").strip()
-                    detail["removed_chars"] = len(reply)
-                else:
-                    new = cur
-                    detail["note"] = "未找到完整粘贴段落，仅记录删除意图"
-            elif kind == "add_ref":
-                new = cur.rstrip() + "\n[1]"
-                detail["note"] = "在正文末尾插入引用标注 [1]"
-            else:  # del_para：文本框无法感知选区，记录意图 + 由 diff 检测补记
-                new = cur
-                detail["note"] = "记录删减意图，请在上方文本框手动删减（系统自动记录文本变化）"
-            log_event("edit", "edit_" + kind, detail, page="本地文档编辑区",
-                      detection_method="intent" if kind == "del_para" else "callback")
-            if kind != "del_para":
-                st.session_state.temp_editor = new
-                st.session_state.editor_text = new
-                st.session_state.editor_prev_text = new
-            save_data(st.session_state.exp_id, st.session_state.messages, st.session_state.logs,
-                      st.session_state.editor_text, st.session_state.start_time,
-                      st.session_state.final_text, st.session_state.doc_title,
-                      False, True, True, st.session_state.timer_accumulated,
-                      st.session_state.timer_paused, st.session_state.timer_segment_start)
-            st.session_state["edit_flash"] = flash
-            st.rerun()
+        # 编辑操作函数在编辑区顶部定义（必须在 text_area 实例化之前调用，避免 key 冲突）
 
         st.markdown('<div class="sub-note">正文内容（建议 800—1000 字）：</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="info-card" style="margin:-6px 0 12px;">'
+            '📝 <b>填写说明</b>：直接在本框中输入或修改正文，系统会<b>自动记录</b>每一次文本变化。'
+            '如需明确留下<b>「粘贴智能体内容 / 删除已粘贴内容 / 插入引用标注 / 删减段落」</b>这几类操作的记录，'
+            '请点击下方的对应按钮——按钮会真实执行操作并写入确定的行为编码；不点按钮也可正常编辑，系统仍会依据文本差异自动推断。</div>',
+            unsafe_allow_html=True)
         st.text_area("正文内容", value=st.session_state.editor_text, height=420,
                      key="temp_editor", on_change=update_editor, disabled=disabled_flag,
                      label_visibility="collapsed", placeholder="在此撰写或修改文献综述，系统会自动记录编辑与删减操作。")
@@ -810,16 +827,20 @@ else:
         e1, e2, e3, e4 = st.columns(4)
         with e1:
             if st.button("📋 粘贴智能体内容", key="op_paste", use_container_width=True, disabled=disabled_flag):
-                apply_edit_action("paste", "已粘贴最近一条智能体回复，并记录 TE1。")
+                st.session_state["edit_pending"] = ("paste", "已粘贴最近一条智能体回复，并记录 TE1。")
+                st.rerun()
         with e2:
             if st.button("🗑 删除已粘贴内容", key="rv_del_pasted", use_container_width=True, disabled=disabled_flag):
-                apply_edit_action("del_pasted", "已尝试删除粘贴内容，并记录 RV4（幻觉剔除）。")
+                st.session_state["edit_pending"] = ("del_pasted", "已尝试删除粘贴内容，并记录 RV4（幻觉剔除）。")
+                st.rerun()
         with e3:
             if st.button("🔖 插入引用标注", key="op_add_ref", use_container_width=True, disabled=disabled_flag):
-                apply_edit_action("add_ref", "已在正文末尾插入引用标注，并记录 TE4。")
+                st.session_state["edit_pending"] = ("add_ref", "已在正文末尾插入引用标注，并记录 TE4。")
+                st.rerun()
         with e4:
             if st.button("✂ 删减选中段落", key="op_del_para", use_container_width=True, disabled=disabled_flag):
-                apply_edit_action("del_para", "已记录删减意图（TE3），请在正文框中手动删减，系统将自动记录文本变化。")
+                st.session_state["edit_pending"] = ("del_para", "已记录删减意图（TE3），请在正文框中手动删减，系统将自动记录文本变化。")
+                st.rerun()
 
         char_count = len(st.session_state.get("temp_editor","").replace(" ","").replace("\n",""))
         para_count = len([p for p in st.session_state.get("temp_editor","").split("\n") if p.strip()])
