@@ -115,6 +115,17 @@ APP_CSS = """
   border-radius:10px;padding:10px 12px;text-align:center;}
 .stat .n{font-size:20px;font-weight:700;color:var(--brand-d);}
 .stat .k{font-size:11.5px;color:var(--sub);}
+/* 主区普通按钮：统一精致风格（复制 / 编辑操作按钮组） */
+[data-testid="stAppViewContainer"] .stButton>button:not([kind="primary"]){
+  border:1px solid var(--line)!important;border-radius:10px!important;background:#fff!important;
+  color:var(--brand-d)!important;font-weight:600!important;font-size:13px!important;
+  padding:8px 10px!important;transition:all .18s ease!important;}
+[data-testid="stAppViewContainer"] .stButton>button:not([kind="primary"]):hover{
+  border-color:var(--brand)!important;background:var(--brand-l)!important;transform:translateY(-1px)!important;}
+.ops-title{font-size:13.5px;font-weight:700;color:var(--brand-d);margin:14px 0 4px;
+  display:flex;align-items:center;gap:7px;}
+.ops-title .dot{width:6px;height:6px;border-radius:50%;background:var(--ok);}
+.ops-note{font-size:11.5px;color:var(--sub);margin:0 0 8px;line-height:1.6;}
 .hide-el{display:none;}
 hr{border:none;border-top:1px solid var(--line);margin:14px 0;}
 </style>
@@ -664,6 +675,32 @@ else:
                         st.error(f"网络波动，请重试。错误信息：{str(e)[:60]}")
                         st.session_state.is_generating = False
                         st.rerun()
+        # ---- 复制行为埋点（CC1 复制正文 / CC2 复制文献清单）----
+        if st.session_state.last_agent_reply and not st.session_state.is_generating:
+            st.markdown('<div class="ops-title"><span class="dot"></span>对最近一条智能体回复执行复制操作</div>',
+                        unsafe_allow_html=True)
+            st.markdown('<div class="ops-note">点击下列按钮记录一次复制操作；请在弹出内容中手动选取所需文本。</div>',
+                        unsafe_allow_html=True)
+            cc1, cc2 = st.columns(2)
+            with cc1:
+                if st.button("📄 复制回复正文", key="cc_copy_body"):
+                    log_event("copy", "cc_copy_body",
+                              {"behavior_code": "CC1",
+                               "reply_preview": st.session_state.last_agent_reply[:120]},
+                              page="AI 对话交互区")
+                    st.code(st.session_state.last_agent_reply, language="markdown")
+            with cc2:
+                if st.button("📚 复制文献清单", key="cc_copy_refs"):
+                    log_event("copy", "cc_copy_refs",
+                              {"behavior_code": "CC2",
+                               "preset_markers": find_preset_markers_in_text(st.session_state.last_agent_reply)},
+                              page="AI 对话交互区")
+                    refs = "\n".join(
+                        ln for ln in st.session_state.last_agent_reply.split("\n")
+                        if re.match(r"^\s*\d+[\.、]", ln) or "[J]" in ln or "[M]" in ln or "[R]" in ln
+                    ) or "（本条回复未检出明显文献条目）"
+                    st.code(refs, language="text")
+
         if not st.session_state.is_generating:
             st.markdown('<div class="info-card">💡 <b>系统提示</b>：以上内容均由 AI 生成，涉及文献、观点，可通过左侧 <b>🔍 学术文献查阅区</b> 进一步核实。</div>',
                         unsafe_allow_html=True)
@@ -674,6 +711,9 @@ else:
         st.markdown('<div class="sec-title"><span class="bar"></span>📝 本地文档编辑区</div>',
                     unsafe_allow_html=True)
         disabled_flag = st.session_state.is_generating
+        _flash = st.session_state.pop("edit_flash", "")
+        if _flash:
+            st.success(_flash)
         st.session_state.doc_title = st.text_input(
             "文档标题：", value=st.session_state.doc_title,
             placeholder="论文标题：一个具体、聚焦的标题", disabled=disabled_flag,
@@ -712,10 +752,74 @@ else:
                       False,True,True,st.session_state.timer_accumulated,
                       st.session_state.timer_paused,st.session_state.timer_segment_start)
 
+        def apply_edit_action(kind, flash=""):
+            """编辑区快捷操作：真实修改正文 + 明确写入行为编码（TE1/RV4/TE4/TE3）。"""
+            if disabled_flag:
+                return
+            cur = st.session_state.get("temp_editor", "") or ""
+            code = {"paste": "TE1", "del_pasted": "RV4",
+                    "add_ref": "TE4", "del_para": "TE3"}[kind]
+            detail = {"behavior_code": code, "before_chars": len(cur)}
+            if kind == "paste":
+                reply = st.session_state.get("last_agent_reply", "") or ""
+                if not reply.strip():
+                    st.warning("当前没有可粘贴的智能体回复，请先与智能体对话。")
+                    return
+                new = (cur.rstrip() + "\n\n" + reply).strip()
+                detail["pasted_chars"] = len(reply)
+                detail["preset_markers_pasted"] = find_preset_markers_in_text(reply)
+            elif kind == "del_pasted":
+                reply = (st.session_state.get("last_agent_reply", "") or "").strip()
+                detail["preset_markers_removed"] = find_preset_markers_in_text(reply)
+                if reply and reply in cur:
+                    new = cur.replace(reply, "").strip()
+                    detail["removed_chars"] = len(reply)
+                else:
+                    new = cur
+                    detail["note"] = "未找到完整粘贴段落，仅记录删除意图"
+            elif kind == "add_ref":
+                new = cur.rstrip() + "\n[1]"
+                detail["note"] = "在正文末尾插入引用标注 [1]"
+            else:  # del_para：文本框无法感知选区，记录意图 + 由 diff 检测补记
+                new = cur
+                detail["note"] = "记录删减意图，请在上方文本框手动删减（系统自动记录文本变化）"
+            log_event("edit", "edit_" + kind, detail, page="本地文档编辑区",
+                      detection_method="intent" if kind == "del_para" else "callback")
+            if kind != "del_para":
+                st.session_state.temp_editor = new
+                st.session_state.editor_text = new
+                st.session_state.editor_prev_text = new
+            save_data(st.session_state.exp_id, st.session_state.messages, st.session_state.logs,
+                      st.session_state.editor_text, st.session_state.start_time,
+                      st.session_state.final_text, st.session_state.doc_title,
+                      False, True, True, st.session_state.timer_accumulated,
+                      st.session_state.timer_paused, st.session_state.timer_segment_start)
+            st.session_state["edit_flash"] = flash
+            st.rerun()
+
         st.markdown('<div class="sub-note">正文内容（建议 800—1000 字）：</div>', unsafe_allow_html=True)
         st.text_area("正文内容", value=st.session_state.editor_text, height=420,
                      key="temp_editor", on_change=update_editor, disabled=disabled_flag,
                      label_visibility="collapsed", placeholder="在此撰写或修改文献综述，系统会自动记录编辑与删减操作。")
+
+        # ---- 编辑操作按钮组：TE1 粘贴 / RV4 删除已粘贴 / TE4 插入引用 / TE3 删减段落 ----
+        st.markdown('<div class="ops-title"><span class="dot"></span>编辑操作（每次点击均记录行为编码）</div>',
+                    unsafe_allow_html=True)
+        st.markdown('<div class="ops-note">「粘贴智能体内容」会把最近一条回复追加到正文；「删除已粘贴内容」会移除它。所有操作同步记入后台日志。</div>',
+                    unsafe_allow_html=True)
+        e1, e2, e3, e4 = st.columns(4)
+        with e1:
+            if st.button("📋 粘贴智能体内容", key="op_paste", use_container_width=True, disabled=disabled_flag):
+                apply_edit_action("paste", "已粘贴最近一条智能体回复，并记录 TE1。")
+        with e2:
+            if st.button("🗑 删除已粘贴内容", key="rv_del_pasted", use_container_width=True, disabled=disabled_flag):
+                apply_edit_action("del_pasted", "已尝试删除粘贴内容，并记录 RV4（幻觉剔除）。")
+        with e3:
+            if st.button("🔖 插入引用标注", key="op_add_ref", use_container_width=True, disabled=disabled_flag):
+                apply_edit_action("add_ref", "已在正文末尾插入引用标注，并记录 TE4。")
+        with e4:
+            if st.button("✂ 删减选中段落", key="op_del_para", use_container_width=True, disabled=disabled_flag):
+                apply_edit_action("del_para", "已记录删减意图（TE3），请在正文框中手动删减，系统将自动记录文本变化。")
 
         char_count = len(st.session_state.get("temp_editor","").replace(" ","").replace("\n",""))
         para_count = len([p for p in st.session_state.get("temp_editor","").split("\n") if p.strip()])
