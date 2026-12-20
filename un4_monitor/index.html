@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>UN4 visibility monitor</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
+  </style>
+</head>
+<body>
+  <script>
+    (function () {
+      var KEY = "un4_event_buffer";
+
+      function ready() {
+        window.parent.postMessage(
+          { type: "streamlit:componentReady", apiVersion: 1 },
+          "*"
+        );
+      }
+
+      function flush() {
+        var buf = [];
+        try { buf = JSON.parse(sessionStorage.getItem(KEY) || "[]"); } catch (e) { buf = []; }
+        window.parent.postMessage(
+          { type: "streamlit:setComponentValue", value: buf, dataType: "json" },
+          "*"
+        );
+      }
+
+      function push(eventName) {
+        var buf = [];
+        try { buf = JSON.parse(sessionStorage.getItem(KEY) || "[]"); } catch (e) { buf = []; }
+        buf.push({ event: eventName, ts_ms: Date.now(), iso: new Date().toISOString() });
+        try { sessionStorage.setItem(KEY, JSON.stringify(buf)); } catch (e) {}
+        flush();
+      }
+
+      document.addEventListener("visibilitychange", function () {
+        if (document.visibilityState === "hidden") push("leave");
+        else if (document.visibilityState === "visible") push("return");
+      });
+
+      ready();
+      flush();
+    })();
+  </script>
+</body>
+</html>
