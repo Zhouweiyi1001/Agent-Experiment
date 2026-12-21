@@ -975,7 +975,7 @@ else:
                         "https://api.openalex.org/works",
                         params={"search":search_query,"per-page":5,
                                 "page":st.session_state.get("openalex_page",1),
-                                "select":"display_name,publication_year,authorships,primary_location,doi"},
+                                "select":"display_name,publication_year,authorships,primary_location,doi,id"},
                         timeout=20)
                     data = resp.json()
                     results = data.get("results",[])
@@ -984,17 +984,86 @@ else:
                     else:
                         st.success(f"找到约 {data['meta']['count']} 条结果：")
                         for i, work in enumerate(results,1):
-                            with st.expander(f"{i}. {work.get('display_name')} ({work.get('publication_year')})"):
+                            title = work.get("display_name") or "（无标题）"
+                            with st.expander(f"{i}. {title} ({work.get('publication_year')})"):
                                 auths = work.get("authorships",[])
                                 names = [a["author"]["display_name"] for a in auths[:3]
                                          if "author" in a and "display_name" in a["author"]]
                                 st.markdown(f"**作者**：{', '.join(names) if names else '未知'}")
                                 src = (work.get("primary_location") or {}).get("source") or {}
                                 st.markdown(f"**来源**：{src.get('display_name','未知期刊')}")
-                                if work.get("doi"):
-                                    st.markdown(f"**DOI**：[{work['doi']}]({work['doi']})")
+                                doi = work.get("doi") or ""
+                                oa_id = work.get("id") or ""  # 形如 https://openalex.org/W2741809807
+                                if doi:
+                                    st.markdown(
+                                        f'**DOI**：<a href="{doi}" target="_blank" rel="noopener noreferrer">{doi}</a>',
+                                        unsafe_allow_html=True)
+                                # 每条文献均提供可点击链接，新标签页打开，避免实验页面跳出
+                                oa_url = oa_id or (f"https://doi.org/{doi}" if doi else "")
+                                links = []
+                                if oa_url:
+                                    links.append(
+                                        f'<a href="{oa_url}" target="_blank" rel="noopener noreferrer">🔗 OpenAlex 详情页</a>')
+                                baidu_title_url = "https://xueshu.baidu.com/s?wd=" + urllib.parse.quote(title)
+                                links.append(
+                                    f'<a href="{baidu_title_url}" target="_blank" rel="noopener noreferrer">🔍 百度学术检索</a>')
+                                st.markdown("　|　".join(links), unsafe_allow_html=True)
                 except Exception as e:
                     st.error(f"OpenAlex 查询失败：{str(e)[:60]}")
+            st.markdown("</div>", unsafe_allow_html=True)
+
+            # ---------- Crossref（DOI 权威元数据，补充中文 DOI 期刊）----------
+            st.markdown('<div class="panel"><h3>📚 Crossref 学术文献库（DOI 权威元数据）</h3>', unsafe_allow_html=True)
+            st.markdown('<div class="sub-note">Crossref 收录全球已注册 DOI 的期刊论文，可补充 OpenAlex 未覆盖的中文 DOI 期刊。检索词与上方一致，点击链接在新标签页打开，不影响实验页面。</div>', unsafe_allow_html=True)
+            with st.spinner("正在检索 Crossref..."):
+                try:
+                    cr_params = {
+                        "query.bibliographic": search_query,
+                        "rows": 5,
+                        "select": "title,author,DOI,URL,published,container-title",
+                        "mailto": "experiment@example.com",
+                    }
+                    cr_resp = requests.get(
+                        "https://api.crossref.org/works", params=cr_params, timeout=20,
+                        headers={"User-Agent": "ExperimentAgent/1.0 (mailto:experiment@example.com)"})
+                    cr_items = cr_resp.json().get("message", {}).get("items", [])
+                    log_event("ai_search", "search_crossref",
+                              {"query": search_query, "count": len(cr_items)}, page="学术文献查阅区")
+                    if not cr_items:
+                        st.warning(f"⚠️ Crossref 未找到『{search_query}』。")
+                    else:
+                        st.success(f"Crossref 返回 {len(cr_items)} 条结果：")
+                        for i, it in enumerate(cr_items, 1):
+                            cr_title = (it.get("title") or ["（无标题）"])[0]
+                            cr_authors = it.get("author") or []
+                            cr_names = [f"{a.get('given','')} {a.get('family','')}".strip()
+                                        for a in cr_authors[:3]]
+                            cr_year = ""
+                            try:
+                                cr_year = (it.get("published") or {}).get("date-parts", [[]])[0][0]
+                            except Exception:
+                                pass
+                            cr_journal = (it.get("container-title") or [""])[0]
+                            cr_doi = it.get("DOI") or ""
+                            with st.expander(f"{i}. {cr_title} ({cr_year})"):
+                                st.markdown(f"**作者**：{', '.join(cr_names) if cr_names else '未知'}")
+                                if cr_journal:
+                                    st.markdown(f"**来源**：{cr_journal}")
+                                if cr_doi:
+                                    st.markdown(
+                                        f'**DOI**：<a href="https://doi.org/{cr_doi}" target="_blank" '
+                                        f'rel="noopener noreferrer">{cr_doi}</a>', unsafe_allow_html=True)
+                                cr_links = []
+                                if cr_doi:
+                                    cr_links.append(
+                                        f'<a href="https://doi.org/{cr_doi}" target="_blank" '
+                                        f'rel="noopener noreferrer">🔗 原文链接</a>')
+                                cr_baidu = "https://xueshu.baidu.com/s?wd=" + urllib.parse.quote(cr_title)
+                                cr_links.append(
+                                    f'<a href="{cr_baidu}" target="_blank" rel="noopener noreferrer">🔍 百度学术检索</a>')
+                                st.markdown("　|　".join(cr_links), unsafe_allow_html=True)
+                except Exception as e:
+                    st.error(f"Crossref 查询失败：{str(e)[:60]}")
             st.markdown("</div>", unsafe_allow_html=True)
 
     else:
