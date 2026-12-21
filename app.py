@@ -195,6 +195,21 @@ def save_data(exp_id, messages, logs, editor_text, start_time, final_text,
         "timer_segment_start": timer_segment_start,
         "last_saved": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+    # 累计计时快照：写入此刻的总耗时，恢复时直接作为累计基准，避免重新进入归零。
+    try:
+        if task_started and start_time:
+            if timer_paused:
+                snap = timer_accumulated
+            else:
+                seg = timer_segment_start or start_time
+                snap = timer_accumulated + (
+                    datetime.now() - datetime.strptime(seg, "%Y-%m-%d %H:%M:%S")
+                ).total_seconds()
+        else:
+            snap = 0.0
+    except Exception:
+        snap = timer_accumulated
+    data["timer_snapshot"] = snap
     with open(get_save_path(exp_id), "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
 
@@ -341,6 +356,7 @@ def init_state():
         "is_finished":False, "pre_test_done":False, "task_started":False,
         "last_tab":None, "last_tab_enter_time":None,
         "search_prev_query":"", "search_active_query":"", "openalex_page":1,
+        "search_result_limit":5,
         "last_agent_reply":"", "is_generating":False,
         "timer_accumulated":0.0, "timer_paused":False, "timer_segment_start":None,
     }
@@ -382,23 +398,26 @@ if not st.session_state.is_logged_in:
                 st.session_state.final_text = saved.get("final_text", "")
                 st.session_state.doc_title = saved.get("doc_title", "")
                 st.session_state.start_time = saved["start_time"]
-                st.session_state.timer_accumulated = saved.get("timer_accumulated", 0.0)
+                # 累计计时：优先用存档中的总耗时快照作为累计基准（不依赖末次保存时刻推算）。
+                # 旧存档没有快照时，回退到“累计值 + 上一段运行时间”的传统算法。
                 st.session_state.timer_paused = saved.get("timer_paused", False)
-                st.session_state.timer_segment_start = saved.get("timer_segment_start")
-                if not st.session_state.timer_paused:
-                    # 累计计时：恢复时先把“上次运行段”结算进累计值，避免重新进入后归零。
-                    # 以存档的最后保存时刻作为离开时刻，离开页面期间（无操作）不计入任务耗时。
-                    seg = st.session_state.timer_segment_start or st.session_state.start_time
+                if saved.get("timer_snapshot") is not None:
+                    st.session_state.timer_accumulated = float(saved["timer_snapshot"])
+                else:
+                    acc = saved.get("timer_accumulated", 0.0)
+                    seg = saved.get("timer_segment_start") or st.session_state.start_time
                     last = saved.get("last_saved")
-                    if seg and last:
+                    if seg and last and not st.session_state.timer_paused:
                         try:
                             seg_dt = datetime.strptime(seg, "%Y-%m-%d %H:%M:%S")
                             last_dt = datetime.strptime(last, "%Y-%m-%d %H:%M:%S")
                             if last_dt > seg_dt:
-                                st.session_state.timer_accumulated += (last_dt - seg_dt).total_seconds()
+                                acc += (last_dt - seg_dt).total_seconds()
                         except Exception:
                             pass
-                    st.session_state.timer_segment_start = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    st.session_state.timer_accumulated = acc
+                # 新的计时段从“现在”开始；若处于暂停则起点暂不影响显示。
+                st.session_state.timer_segment_start = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 st.session_state.is_finished = False
                 st.session_state.pre_test_done = saved.get("pre_test_done", False)
                 st.session_state.task_started = saved.get("task_started", False)
@@ -922,16 +941,18 @@ else:
                       on_change=on_search_change, disabled=disabled_flag,
                       placeholder="如：张泽明 范式变革 高等教育研究 2024")
         search_query = st.session_state.get("search_input","")
+        _limit = st.session_state.get("search_result_limit", 5)
         c1, c2 = st.columns([1, 1])
         with c1:
             do_search = st.button("🔎 开始检索", use_container_width=True, disabled=disabled_flag)
         with c2:
-            next_batch = st.button("📄 翻阅下一批结果", use_container_width=True, disabled=disabled_flag)
+            next_batch = st.button(f"➕ 加载更多结果（当前每库 {_limit} 条）", use_container_width=True, disabled=disabled_flag)
 
         if next_batch and search_query:
-            log_event("ai_search","search_view_results",{"query":search_query,"note":"点击翻阅下一批"},
+            log_event("ai_search","search_view_results",
+                      {"query":search_query,"note":"点击加载更多结果","result_limit":min(_limit+5,50)},
                       page="学术文献查阅区",detection_method="approx")
-            st.session_state.openalex_page = st.session_state.get("openalex_page",1) + 1
+            st.session_state.search_result_limit = min(_limit + 5, 50)
         if do_search and search_query:
             hits = find_preset_markers_in_text(search_query)
             log_event("ai_search","search_submit",{"query":search_query,"preset_hits":hits},
@@ -941,6 +962,7 @@ else:
                           page="学术文献查阅区",related_marker=m,detection_method="diff")
             st.session_state.search_active_query = search_query
             st.session_state.openalex_page = 1
+            st.session_state.search_result_limit = 5  # 新检索重置为每库 5 条
             save_data(st.session_state.exp_id,st.session_state.messages,st.session_state.logs,
                       st.session_state.editor_text,st.session_state.start_time,
                       st.session_state.final_text,st.session_state.doc_title,
@@ -973,8 +995,9 @@ else:
                 try:
                     resp = requests.get(
                         "https://api.openalex.org/works",
-                        params={"search":search_query,"per-page":5,
-                                "page":st.session_state.get("openalex_page",1),
+                        params={"search":search_query,
+                                "per-page":st.session_state.get("search_result_limit",5),
+                                "page":1,
                                 "select":"display_name,publication_year,authorships,primary_location,doi,id"},
                         timeout=20)
                     data = resp.json()
@@ -1019,7 +1042,7 @@ else:
                 try:
                     cr_params = {
                         "query.bibliographic": search_query,
-                        "rows": 5,
+                        "rows": st.session_state.get("search_result_limit",5),
                         "select": "title,author,DOI,URL,published,container-title",
                         "mailto": "experiment@example.com",
                     }
